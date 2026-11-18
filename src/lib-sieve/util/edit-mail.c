@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "array.h"
@@ -553,8 +552,9 @@ edit_mail_header_field_create(struct edit_mail *edmail, const char *field_name,
 					      &field->body_offset);
 
 		/* Copy to new field */
-		field->data = i_strndup(str_data(data), str_len(data));
 		field->size = str_len(data);
+		field->data = i_malloc(field->size + 1);
+		memcpy(field->data, str_data(data), field->size);
 		field->virtual_size = (edmail->crlf ?
 				       field->size : field->size + lines);
 		field->lines = lines;
@@ -830,8 +830,9 @@ static int edit_mail_headers_parse(struct edit_mail *edmail)
 
 			field->size = str_len(hdr_data);
 			field->virtual_size = field->size + vsize_diff;
-			field->data = i_strndup(str_data(hdr_data),
-						field->size);
+			field->data = i_malloc(field->size + 1);
+			memcpy(field->data, str_data(hdr_data),
+			       field->size);
 			field->offset = offset;
 			field->lines = lines;
 
@@ -890,7 +891,17 @@ static int edit_mail_headers_parse(struct edit_mail *edmail)
 		}
 	}
 
-	/* Rebuild header index */
+	/* Rebuild header index. Reset first pointers before rebuilding so that
+	   the actual first occurrence in the final list is used. Without this,
+	   a snapshot's pre-set first pointer may refer to an appended field
+	   that sits later in the list than a parsed field with the same header,
+	   causing deleteheader to miss the parsed fields while still freeing
+	   the header_index — leaving stale field_idx->header pointers. */
+	struct _header_index *hidx = edmail->headers_head;
+	while (hidx != NULL) {
+		hidx->first = NULL;
+		hidx = hidx->next;
+	}
 	current = edmail->header_fields_head;
 	while (current != NULL) {
 		if (current->header->first == NULL)
@@ -1838,7 +1849,7 @@ merge_from_parent(struct edit_mail_istream *edstream, uoff_t parent_v_offset,
 	} while (pos <= cur_pos && ret > 0);
 
 	/* Don't read beyond parent end offset */
-	if (parent_end_v_offset != (uoff_t)-1) {
+	if (parent_end_v_offset != UOFF_T_MAX) {
 		parent_bytes_left = (size_t)(parent_end_v_offset -
 					     parent_v_offset);
 		if (pos >= parent_bytes_left) {
@@ -2088,7 +2099,7 @@ static ssize_t edit_mail_istream_read(struct istream_private *stream)
 		copy_v_offset = edmail->hdr_size.physical_size;
 	}
 
-	ret = merge_from_parent(edstream, parent_v_offset, (uoff_t)-1,
+	ret = merge_from_parent(edstream, parent_v_offset, UOFF_T_MAX,
 				copy_v_offset);
 	if (ret != 0)
 		return ret;
@@ -2270,5 +2281,6 @@ struct istream *edit_mail_istream_create(struct edit_mail *edmail)
 
 	i_stream_seek(wrapped, 0);
 
-	return i_stream_create(&edstream->istream, wrapped, -1, 0);
+	return i_stream_create(&edstream->istream, wrapped, -1,
+			       ISTREAM_HIDDEN_INPUTS_NONE, 0);
 }

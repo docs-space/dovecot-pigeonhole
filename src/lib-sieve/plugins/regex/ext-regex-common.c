@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "sieve-common.h"
 #include "sieve-match-types.h"
@@ -17,6 +16,5 @@ const struct sieve_operand_def regex_match_type_operand = {
 	.name = "regex match",
 	.ext_def = &regex_extension,
 	.class = &sieve_match_type_operand_class,
-	.interface = &ext_match_types
+	.interface = &ext_match_types,
 };
-

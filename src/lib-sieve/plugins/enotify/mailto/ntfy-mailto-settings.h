@@ -7,6 +7,8 @@ struct ntfy_mailto_settings {
 	pool_t pool;
 
 	const char *envelope_from;
+	unsigned int max_recipients;
+	unsigned int max_headers;
 
 	struct {
 		struct sieve_address_source envelope_from;

@@ -33,6 +33,8 @@ enum sieve_flag {
 	SIEVE_FLAG_HOME_RELATIVE = (1 << 0),
 	/* Sieve is running in command line tool */
 	SIEVE_FLAG_COMMAND_LINE = (1 << 1),
+	/* Sieve is dumping capabilities only */
+	SIEVE_FLAG_DUMP_CAPABILITIES = (1 << 2),
 };
 
 /* Sieve evaluation can be performed at various different points as messages
@@ -231,8 +233,9 @@ struct sieve_script_env {
 	/* Callbacks */
 
 	/* Interface for sending mail */
-	void *(*smtp_start)(const struct sieve_script_env *senv,
-			    const struct smtp_address *mail_from);
+	int (*smtp_start)(const struct sieve_script_env *senv,
+			  const struct smtp_address *mail_from,
+			  void **handle_r, const char **error_r);
 	/* Add a new recipient */
 	void (*smtp_add_rcpt)(const struct sieve_script_env *senv, void *handle,
 			      const struct smtp_address *rcpt_to);

@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "unichar.h"
@@ -509,7 +508,7 @@ int sieve_variables_modifiers_code_read(
 
 	t_array_init(modifiers, mdfs);
 
-	lprec = (unsigned int)-1;
+	lprec = UINT_MAX;
 	for (i = 0; i < mdfs; i++) {
 		struct sieve_variables_modifier modf;
 

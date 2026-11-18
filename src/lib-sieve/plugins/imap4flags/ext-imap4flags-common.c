@@ -1,7 +1,7 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
+#include "hash.h"
 #include "str.h"
 #include "str-sanitize.h"
 #include "mail-storage.h"
@@ -362,7 +362,6 @@ ext_imap4flags_iter_get_flag_str(struct ext_imap4flags_iter *iter)
 				string_t *flag = t_str_new(fp-fstart+1);
 				str_append_data(flag, fstart, fp-fstart);
 
-				iter->last = fstart - fbegin;
 				iter->offset = fp - fbegin;
 
 				return flag;
@@ -377,7 +376,6 @@ ext_imap4flags_iter_get_flag_str(struct ext_imap4flags_iter *iter)
 		fp++;
 	}
 
-	iter->last = fstart - fbegin;
 	iter->offset = fp - fbegin;
 	return NULL;
 }
@@ -392,19 +390,6 @@ const char *ext_imap4flags_iter_get_flag(struct ext_imap4flags_iter *iter)
 	return str_c(flag);
 }
 
-static void ext_imap4flags_iter_delete_last(struct ext_imap4flags_iter *iter)
-{
-	iter->offset++;
-	if (iter->offset > str_len(iter->flags_list))
-		iter->offset = str_len(iter->flags_list);
-	if (iter->offset == str_len(iter->flags_list) && iter->last > 0)
-		iter->last--;
-
-	str_delete(iter->flags_list, iter->last, iter->offset - iter->last);
-
-	iter->offset = iter->last;
-}
-
 /* Flag operations */
 
 static string_t *
@@ -413,58 +398,76 @@ ext_imap4flags_get_flag_variable(const struct sieve_runtime_env *renv,
 				 struct sieve_variable_storage *storage,
 				 unsigned int var_index) ATTR_NULL(2);
 
-static bool flags_list_flag_exists(string_t *flags_list, const char *flag)
-{
-	const char *flg;
-	struct ext_imap4flags_iter flit;
-
-	ext_imap4flags_iter_init(&flit, flags_list);
-	while ((flg = ext_imap4flags_iter_get_flag(&flit)) != NULL) {
-		if (strcasecmp(flg, flag) == 0)
-			return TRUE;
-	}
-	return FALSE;
-}
-
-static void flags_list_flag_delete(string_t *flags_list, const char *flag)
-{
-	const char *flg;
-	struct ext_imap4flags_iter flit;
-
-	ext_imap4flags_iter_init(&flit, flags_list);
-
-	while ((flg = ext_imap4flags_iter_get_flag(&flit)) != NULL) {
-		if (strcasecmp(flg, flag) == 0)
-			ext_imap4flags_iter_delete_last(&flit);
-	}
-}
-
 static void flags_list_add_flags(string_t *flags_list, string_t *flags)
 {
+	HASH_TABLE(const char *, void *) flags_set;
 	const char *flg;
 	struct ext_imap4flags_iter flit;
 
-	ext_imap4flags_iter_init(&flit, flags);
+	/* Use a hash table for detecting duplicates. Otherwise adding a huge
+	   number of flags would take quadratic time. */
+	hash_table_create(&flags_set, pool_datastack_create(), 0,
+			  strcase_hash, strcasecmp);
+	/* Add the existing flags. Use update, since the list may already
+	   contain duplicates when it was set directly as a variable. */
+	ext_imap4flags_iter_init(&flit, flags_list);
+	while ((flg = ext_imap4flags_iter_get_flag(&flit)) != NULL)
+		hash_table_update(flags_set, flg, POINTER_CAST(1));
 
+	/* Append the new flags that don't exist yet */
+	ext_imap4flags_iter_init(&flit, flags);
 	while ((flg = ext_imap4flags_iter_get_flag(&flit)) != NULL) {
-		if (sieve_ext_imap4flags_flag_is_valid(flg) &&
-		    !flags_list_flag_exists(flags_list, flg)) {
-			if (str_len(flags_list) != 0)
-				str_append_c(flags_list, ' ');
-			str_append(flags_list, flg);
-		}
+		if (!sieve_ext_imap4flags_flag_is_valid(flg) ||
+		    hash_table_lookup(flags_set, flg) != NULL)
+			continue;
+
+		if (str_len(flags_list) != 0)
+			str_append_c(flags_list, ' ');
+		str_append(flags_list, flg);
+		/* Remember the added flag also, so duplicates within the new
+		   flags won't be added more than once. */
+		hash_table_insert(flags_set, flg, POINTER_CAST(1));
 	}
+	hash_table_destroy(&flags_set);
 }
 
 static void flags_list_remove_flags(string_t *flags_list, string_t *flags)
 {
+	HASH_TABLE(const char *, void *) remove_set;
 	const char *flg;
 	struct ext_imap4flags_iter flit;
+	string_t *new_flags_list;
+	bool removed = FALSE;
 
+	/* Build a new flags list without the removed flags in a single pass.
+	   Otherwise removing a huge number of flags would take quadratic
+	   time. */
+	hash_table_create(&remove_set, pool_datastack_create(), 0,
+			  strcase_hash, strcasecmp);
+	/* Add the flags to be removed. Use update, since they may contain
+	   duplicates. */
 	ext_imap4flags_iter_init(&flit, flags);
-
 	while ((flg = ext_imap4flags_iter_get_flag(&flit)) != NULL)
-		flags_list_flag_delete(flags_list, flg);
+		hash_table_update(remove_set, flg, POINTER_CAST(1));
+
+	/* Copy the existing flags that aren't being removed */
+	new_flags_list = t_str_new(str_len(flags_list));
+	ext_imap4flags_iter_init(&flit, flags_list);
+	while ((flg = ext_imap4flags_iter_get_flag(&flit)) != NULL) {
+		if (hash_table_lookup(remove_set, flg) != NULL) {
+			removed = TRUE;
+			continue;
+		}
+		if (str_len(new_flags_list) != 0)
+			str_append_c(new_flags_list, ' ');
+		str_append(new_flags_list, flg);
+	}
+	hash_table_destroy(&remove_set);
+
+	if (removed) {
+		str_truncate(flags_list, 0);
+		str_append_str(flags_list, new_flags_list);
+	}
 }
 
 static void flags_list_set_flags(string_t *flags_list, string_t *flags)
@@ -528,7 +531,9 @@ int sieve_ext_imap4flags_set_flags(const struct sieve_runtime_env *renv,
 					    "set flags '%s'",
 					    str_c(flags_item));
 
-			flags_list_add_flags(cur_flags, flags_item);
+			T_BEGIN {
+				flags_list_add_flags(cur_flags, flags_item);
+			} T_END;
 		}
 
 		if (ret < 0)
@@ -557,7 +562,9 @@ int sieve_ext_imap4flags_add_flags(const struct sieve_runtime_env *renv,
 					    "add flags '%s'",
 					    str_c(flags_item));
 
-			flags_list_add_flags(cur_flags, flags_item);
+			T_BEGIN {
+				flags_list_add_flags(cur_flags, flags_item);
+			} T_END;
 		}
 
 		if (ret < 0)
@@ -587,7 +594,9 @@ int sieve_ext_imap4flags_remove_flags(const struct sieve_runtime_env *renv,
 					    "remove flags '%s'",
 					    str_c(flags_item));
 
-			flags_list_remove_flags(cur_flags, flags_item);
+			T_BEGIN {
+				flags_list_remove_flags(cur_flags, flags_item);
+			} T_END;
 		}
 
 		if (ret < 0) return
@@ -636,7 +645,7 @@ ext_imap4flags_stringlist_create(const struct sieve_runtime_env *renv,
 
 static struct sieve_stringlist *
 ext_imap4flags_stringlist_create_single(const struct sieve_runtime_env *renv,
-					string_t *flags_string, bool normalize)
+					string_t *flags_string)
 {
 	struct ext_imap4flags_stringlist *strlist;
 
@@ -645,14 +654,7 @@ ext_imap4flags_stringlist_create_single(const struct sieve_runtime_env *renv,
 	strlist->strlist.runenv = renv;
 	strlist->strlist.next_item = ext_imap4flags_stringlist_next_item;
 	strlist->strlist.reset = ext_imap4flags_stringlist_reset;
-	strlist->normalize = normalize;
-
-	if (normalize) {
-		strlist->flags_string = t_str_new(256);
-		flags_list_set_flags(strlist->flags_string, flags_string);
-	} else {
-		strlist->flags_string = flags_string;
-	}
+	strlist->flags_string = flags_string;
 
 	ext_imap4flags_iter_init(&strlist->flit, strlist->flags_string);
 	return &strlist->strlist;
@@ -715,7 +717,7 @@ sieve_ext_imap4flags_get_flags(const struct sieve_runtime_env *renv,
 	if (flags_list == NULL) {
 		i_assert(sieve_extension_is(flg_ext, imap4flags_extension));
 		return ext_imap4flags_stringlist_create_single(
-			renv, _get_flags_string(flg_ext, renv->result), FALSE);
+			renv, _get_flags_string(flg_ext, renv->result));
 	}
 	return ext_imap4flags_stringlist_create(renv, flags_list, TRUE);
 }

@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "str.h"
@@ -30,6 +29,7 @@
 #include "sieve-generator.h"
 #include "sieve-interpreter.h"
 #include "sieve-binary-dumper.h"
+#include "sieve-rusage.h"
 
 #include "sieve.h"
 #include "sieve-common.h"
@@ -90,8 +90,13 @@ int sieve_init(const struct sieve_environment *env,
 		event_set_ptr(event, SETTINGS_EVENT_FILTER_NAME,
 			      (void*)lfilter);
 	}
-	if (settings_get(event, &sieve_setting_parser_info, 0,
-			 &set, &error) < 0) {
+
+	enum settings_get_flags set_flags = 0;
+	if ((env->flags & SIEVE_FLAG_DUMP_CAPABILITIES) != 0)
+		set_flags = SETTINGS_GET_FLAG_FAKE_EXPAND;
+
+	if (settings_get(event, &sieve_setting_parser_info,
+			 set_flags, &set, &error) < 0) {
 		e_error(event, "%s", error);
 		event_unref(&event);
 		return -1;
@@ -444,6 +449,8 @@ sieve_open_script_real(struct sieve_script *script,
 
 	/* Try to open the matching binary */
 	if (sieve_script_binary_load(script, &sbin, error_code_r) == 0) {
+		/* Per-user rusage file (if any) overrides binary header */
+		sieve_binary_apply_persisted_rusage(sbin);
 		sieve_binary_get_resource_usage(sbin, &rusage);
 
 		/* Ok, it exists; now let's see if it is up to date */
@@ -474,6 +481,8 @@ sieve_open_script_real(struct sieve_script *script,
 			sieve_script_label(script));
 
 		sieve_binary_set_resource_usage(sbin, &rusage);
+		/* Per-user rusage file (if any) overrides any carry-forward */
+		sieve_binary_apply_persisted_rusage(sbin);
 	}
 
 	/* Check whether binary can be executed. */

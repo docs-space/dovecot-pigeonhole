@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include <string.h>
 #include "login-common.h"
@@ -12,6 +11,7 @@
 #include "strescape.h"
 #include "buffer.h"
 #include "base64.h"
+#include "client-auth-settings.h"
 #include "dsasl-client.h"
 
 #include "client.h"
@@ -47,6 +47,8 @@ proxy_compose_xclient_forward(struct managesieve_client *client)
 	str = t_str_new(128);
 	for (arg = client->common.auth_passdb_args; *arg != NULL; arg++) {
 		if (str_begins_icase_with(*arg, "forward_")) {
+			if (!client_forward_field_check(&client->common, (*arg)+8))
+				continue;
 			if (str_len(str) > 0)
 				str_append_c(str, '\t');
 			str_append_tabescaped(str, (*arg)+8);
@@ -104,10 +106,11 @@ proxy_write_auth_data(const unsigned char *data, unsigned int data_len,
 static int
 proxy_write_auth(struct managesieve_client *client, string_t *str)
 {
-	struct dsasl_client_settings sasl_set;
-	const unsigned char *output;
-	size_t len;
+	struct client_auth_settings sasl_set;
+	const unsigned char *sasl_output;
+	size_t sasl_output_len;
 	const char *mech_name, *error;
+	int ret;
 
 	i_assert(client->common.proxy_ttl > 1);
 
@@ -121,25 +124,41 @@ proxy_write_auth(struct managesieve_client *client, string_t *str)
 		return -1;
 	}
 
-	if (client->common.proxy_mech == NULL)
-		client->common.proxy_mech = &dsasl_client_mech_plain;
-
-	i_assert(client->common.proxy_sasl_client == NULL);
+	i_assert(client->common.proxy_sasl_session == NULL);
 	i_zero(&sasl_set);
+	sasl_set.mechanism = client->common.proxy_mech_name;
 	sasl_set.authid = (client->common.proxy_master_user != NULL ?
 			   client->common.proxy_master_user :
 			   client->common.proxy_user);
 	sasl_set.authzid = client->common.proxy_user;
 	sasl_set.password = client->common.proxy_password;
-	client->common.proxy_sasl_client =
-		dsasl_client_new(client->common.proxy_mech, &sasl_set);
-	mech_name = dsasl_client_mech_get_name(client->common.proxy_mech);
+
+	struct dsasl_client_parameters sasl_params = {
+		.protocol = "sieve",
+		.host = login_proxy_get_host(client->common.login_proxy),
+		.port = login_proxy_get_port(client->common.login_proxy),
+	};
+	ret = dsasl_client_session_create(sasl_client, client->common.event,
+					  &sasl_params, &sasl_set,
+					  &client->common.proxy_sasl_session,
+					  &error);
+	if (ret <= 0) {
+		const char *reason = t_strdup_printf(
+			"SASL client session init failed: %s", error);
+		login_proxy_failed(client->common.login_proxy,
+			login_proxy_get_event(client->common.login_proxy),
+			LOGIN_PROXY_FAILURE_TYPE_INTERNAL, reason);
+		return -1;
+	}
+	login_proxy_sasl_enable_channel_binding(&client->common);
+	mech_name = dsasl_client_session_get_mech_name(
+		client->common.proxy_sasl_session);
 
 	str_append(str, "AUTHENTICATE ");
 	managesieve_quote_append_string(str, mech_name, FALSE);
-	if (dsasl_client_output(client->common.proxy_sasl_client,
-				&output, &len,
-				&error) != DSASL_CLIENT_RESULT_OK) {
+	if (dsasl_client_session_output(client->common.proxy_sasl_session,
+					&sasl_output, &sasl_output_len,
+					&error) != DSASL_CLIENT_RESULT_OK) {
 		const char *reason = t_strdup_printf(
 			"SASL mechanism %s init failed: %s",
 			mech_name, error);
@@ -148,9 +167,9 @@ proxy_write_auth(struct managesieve_client *client, string_t *str)
 			LOGIN_PROXY_FAILURE_TYPE_INTERNAL, reason);
 		return -1;
 	}
-	if (len > 0) {
+	if (sasl_output != NULL) {
 		str_append_c(str, ' ');
-		proxy_write_auth_data(output, len, str);
+		proxy_write_auth_data(sasl_output, sasl_output_len, str);
 	}
 	str_append(str, "\r\n");
 	return 0;
@@ -167,7 +186,7 @@ proxy_input_auth_challenge(struct managesieve_client *client, const char *line,
 	bool fatal = FALSE;
 	int ret;
 
-	i_assert(client->common.proxy_sasl_client != NULL);
+	i_assert(client->common.proxy_sasl_session != NULL);
 	*challenge_r = NULL;
 
 	/* Build an input stream for the managesieve parser.
@@ -243,6 +262,96 @@ proxy_write_auth_response(struct managesieve_client *client,
 	str_insert(str, 0, "\"");
 	str_append_c(str, '"');
 	return 0;
+}
+
+/* Get the final SASL data from the (SASL "<base64>") response code of the
+   AUTHENTICATE OK response (RFC 5804 section 2.1). Returns 0 and sets data_r
+   to the base64 data and rest_r to the rest of the line after the response
+   code, or data_r to NULL if there is no SASL response code. Returns -1 and
+   sets error_r if the response can't be parsed. */
+static int
+proxy_parse_ok_sasl(const char *line, const char **data_r,
+		    const char **rest_r, const char **error_r)
+{
+	struct istream *input;
+	struct managesieve_parser *parser;
+	const struct managesieve_arg *args, *code;
+	const char *name, *data;
+	bool fatal;
+	int ret;
+
+	*data_r = NULL;
+	*rest_r = NULL;
+	*error_r = NULL;
+	if (!str_begins_icase_with(line, "OK ("))
+		return 0;
+
+	input = i_stream_create_from_data(line, strlen(line));
+	parser = managesieve_parser_create(input, MAX_MANAGESIEVE_LINE);
+	(void)i_stream_read(input);
+
+	/* Only the response and the response code are needed */
+	ret = managesieve_parser_finish_line(parser, 2,
+					     MANAGESIEVE_PARSE_FLAG_LIST,
+					     &args);
+	if (ret < 0) {
+		*error_r = t_strdup(managesieve_parser_get_error(parser,
+								 &fatal));
+		ret = -1;
+	} else if (managesieve_arg_get_list(&args[1], &code) &&
+		   managesieve_arg_get_atom(&code[0], &name) &&
+		   strcasecmp(name, "SASL") == 0) {
+		if (!managesieve_arg_get_string(&code[1], &data) ||
+		    !MANAGESIEVE_ARG_IS_EOL(&code[2])) {
+			*error_r = "Invalid SASL response code";
+			ret = -1;
+		} else {
+			*data_r = t_strdup(data);
+			/* The parser has consumed the line up to the end of
+			   the response code. */
+			*rest_r = t_strdup(line + input->v_offset);
+			ret = 0;
+		}
+	} else {
+		ret = 0;
+	}
+
+	managesieve_parser_destroy(&parser);
+	i_stream_destroy(&input);
+	return ret;
+}
+
+static int
+proxy_input_auth_ok_sasl(struct managesieve_client *client, const char *line,
+			 const char **data_r, const char **rest_r)
+{
+	const char *error;
+
+	if (proxy_parse_ok_sasl(line, data_r, rest_r, &error) == 0)
+		return 0;
+	login_proxy_failed(client->common.login_proxy,
+		login_proxy_get_event(client->common.login_proxy),
+		LOGIN_PROXY_FAILURE_TYPE_PROTOCOL,
+		t_strdup_printf("Server sent invalid AUTHENTICATE response: %s: %s",
+				error, str_sanitize(line, 160)));
+	return -1;
+}
+
+/* Give the final SASL data of the OK response to the SASL session. */
+static int
+proxy_input_auth_final(struct managesieve_client *client, const char *data)
+{
+	string_t *str = t_str_new(128);
+
+	if (base64_decode(data, strlen(data), str) < 0) {
+		login_proxy_failed(client->common.login_proxy,
+			login_proxy_get_event(client->common.login_proxy),
+			LOGIN_PROXY_FAILURE_TYPE_PROTOCOL,
+			"Server sent invalid base64 data in AUTHENTICATE response");
+		return -1;
+	}
+	/* The mechanism has nothing more to send after the final data. */
+	return login_proxy_sasl_step(&client->common, str);
 }
 
 static managesieve_response_t
@@ -459,7 +568,7 @@ managesieve_proxy_parse_auth_reply(const char *line,
 
 	/* Parse the string */
 	input = i_stream_create_from_data(line, strlen(line));
-	parser = managesieve_parser_create(input, (size_t)-1);
+	parser = managesieve_parser_create(input, SIZE_MAX);
 	(void)i_stream_read(input);
 	ret = managesieve_parser_finish_line(parser, 0, 0, &args);
 	if (ret == 1 && managesieve_arg_get_string(&args[0], &reason)) {
@@ -641,6 +750,16 @@ int managesieve_proxy_parse_line(struct client *client, const char *line)
 		if (str_begins_icase(line, "OK", &suffix) &&
 		    (*suffix == '\0' || *suffix == ' ')) {
 			string_t *str = t_str_new(128);
+			const char *sasl_data, *sasl_rest;
+
+			if (proxy_input_auth_ok_sasl(msieve_client, line,
+						     &sasl_data, &sasl_rest) < 0)
+				return -1;
+			if (sasl_data != NULL &&
+			    proxy_input_auth_final(msieve_client, sasl_data) < 0)
+				return -1;
+			if (login_proxy_sasl_verify_success(client) < 0)
+				return -1;
 
 			/* Login successful */
 
@@ -648,8 +767,12 @@ int managesieve_proxy_parse_line(struct client *client, const char *line)
 			          response to be sent.
 			 */
 
-			/* Send this line to client. */
-			str_append(str, line);
+			/* Send this line to client. The final SASL data belongs
+			   to the exchange with the backend. */
+			if (sasl_data != NULL)
+				str_printfa(str, "OK%s", sasl_rest);
+			else
+				str_append(str, line);
 			str_append(str, "\r\n");
 			o_stream_nsend(client->output, str_data(str),
 				       str_len(str));

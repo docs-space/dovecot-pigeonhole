@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "login-common.h"
 #include "buffer.h"
@@ -13,6 +12,7 @@
 #include "settings.h"
 #include "master-service.h"
 #include "auth-client.h"
+#include "auth-master.h"
 
 #include "managesieve-parser.h"
 #include "managesieve-protocol.h"
@@ -51,6 +51,7 @@ bool client_skip_line(struct managesieve_client *msieve_client)
 		}
 	}
 
+	i_stream_skip(client->input, data_size);
 	return FALSE;
 }
 
@@ -211,7 +212,9 @@ cmd_xclient(struct managesieve_client *msieve_client,
 			if (net_str2port(value, &client->local_port) < 0)
 				args_ok = FALSE;
 		} else if (str_begins_icase(arg, "SESSION=", &value)) {
-			if (strlen(value) <= LOGIN_MAX_SESSION_ID_LEN) {
+			if (!auth_session_id_is_valid(value))
+				args_ok = FALSE;
+			else {
 				client->session_id =
 					p_strdup(client->pool, value);
 			}

@@ -1,10 +1,11 @@
-/* Copyright (c) 2017-2018 Pigeonhole authors, see the included COPYING file */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "imap-common.h"
 #include "str.h"
 #include "ioloop.h"
 #include "time-util.h"
 #include "module-context.h"
+#include "settings.h"
 #include "message-address.h"
 #include "mail-user.h"
 #include "mail-duplicate.h"
@@ -16,6 +17,7 @@
 #include "sieve-script.h"
 
 #include "imap-filter-sieve.h"
+#include "imap-filter-sieve-settings.h"
 
 #define DUPLICATE_DB_NAME "lda-dupes"
 
@@ -241,6 +243,8 @@ void imap_filter_sieve_context_free(struct imap_filter_sieve_context **_sctx)
 	if (sctx->trace_log != NULL)
 		sieve_trace_log_free(&sctx->trace_log);
 
+	settings_free(sctx->set);
+
 	str_free(&sctx->errors);
 }
 
@@ -379,12 +383,21 @@ int imap_filter_sieve_compile(struct imap_filter_sieve_context *sctx,
 
 	for (i = 0; i < count; i++) {
 		struct sieve_script *script = scripts[i].script;
+		enum sieve_compile_flags cpflags = 0;
 
 		i_assert(script != NULL);
 
+		/* Restrict extensions that are limited to global scripts. This
+		   matches the NOGLOBAL execution flag used when the script is
+		   run, so that such scripts are rejected cleanly at compile time
+		   rather than reaching a runtime failure. */
+		if (script == sctx->user_script)
+			cpflags |= SIEVE_COMPILE_FLAG_NOGLOBAL;
+
 		scripts[i].binary =
-			imap_sieve_filter_open_script(sctx, script, 0, ehandler,
-						      FALSE, &error_code);
+			imap_sieve_filter_open_script(sctx, script, cpflags,
+						      ehandler, FALSE,
+						      &error_code);
 		if (scripts[i].binary == NULL) {
 			if (error_code != SIEVE_ERROR_NOT_VALID) {
 				const char *errormsg =
@@ -411,6 +424,16 @@ int imap_filter_sieve_compile(struct imap_filter_sieve_context *sctx,
 
 	sieve_error_handler_unref(&ehandler);
 	return ret;
+}
+
+size_t imap_filter_sieve_max_script_size(struct imap_filter_sieve_context *sctx)
+{
+	struct sieve_instance *svinst;
+
+	svinst = imap_filter_sieve_get_svinst(sctx);
+	if (svinst == NULL)
+		return 0;
+	return sieve_max_script_size(svinst);
 }
 
 void imap_filter_sieve_open_input(struct imap_filter_sieve_context *sctx,
@@ -516,20 +539,27 @@ int imap_filter_sieve_open_global(struct imap_filter_sieve_context *sctx,
  * Mail transmission
  */
 
-static void *
+static int
 imap_filter_sieve_smtp_start(const struct sieve_script_env *senv,
-			     const struct smtp_address *mail_from)
+			     const struct smtp_address *mail_from,
+			     void **handle_r, const char **error_r)
 {
 	struct imap_filter_sieve_context *sctx = senv->script_context;
 	struct mail_user *user = sctx->user;
 	struct imap_filter_sieve_user *ifsuser =
 		IMAP_FILTER_SIEVE_USER_CONTEXT_REQUIRE(user);
-	const struct smtp_submit_settings *smtp_set = ifsuser->client->smtp_set;
-	struct smtp_submit_input submit_input;
+	struct smtp_submit *smtp_submit;
 
-	i_zero(&submit_input);
+	i_assert(ifsuser->svinst != NULL);
+	struct smtp_submit_input submit_input = {
+		.event_parent = sieve_get_event(ifsuser->svinst),
+	};
+	if (smtp_submit_init_simple(&submit_input, mail_from,
+				    &smtp_submit, error_r) < 0)
+		return -1;
 
-	return smtp_submit_init_simple(&submit_input, smtp_set, mail_from);
+	*handle_r = smtp_submit;
+	return 0;
 }
 
 static void
@@ -905,11 +935,17 @@ int imap_sieve_filter_run_init(struct imap_filter_sieve_context *sctx)
 {
 	struct sieve_instance *svinst = imap_filter_sieve_get_svinst(sctx);
 	struct sieve_script_env *scriptenv = &sctx->scriptenv;
+	struct client *client = sctx->filter_context->cmd->client;
 	struct mail_user *user = sctx->user;
 	const char *error;
 
 	if (svinst == NULL)
 		return -1;
+	if (settings_get(client->event, &imap_filter_sieve_setting_parser_info,
+			 0, &sctx->set, &error) < 0) {
+		e_error(client->event, "%s", error);
+		return -1;
+	}
 	if (sieve_script_env_init(scriptenv, user, &error) < 0) {
 		e_error(sieve_get_event(svinst),
 			"Failed to initialize script execution: %s",
@@ -1006,6 +1042,7 @@ int imap_sieve_filter_run_mail(struct imap_filter_sieve_context *sctx,
 	struct sieve_exec_status estatus;
 	struct sieve_trace_config trace_config;
 	struct sieve_trace_log *trace_log;
+	unsigned int max_redirects = sctx->set->max_redirects;
 	int ret;
 
 	*errors_r = NULL;
@@ -1017,6 +1054,22 @@ int imap_sieve_filter_run_mail(struct imap_filter_sieve_context *sctx,
 
 	/* Prepare error handler */
 	user_ehandler = imap_filter_sieve_create_error_handler(sctx);
+
+	/* Enforce the cumulative redirect limit for this whole FILTER command
+	   (imap_filter_sieve_max_redirects). This throttles bulk "redirect
+	   bomb" forwarding when a script is run against a large set of
+	   messages. 0 disables redirecting via FILTER entirely; the maximum
+	   value means no limit. */
+	if (sctx->redirect_count >= max_redirects) {
+		sieve_error(user_ehandler, NULL,
+			    "maximum number of redirects (%u) for this FILTER "
+			    "command has been reached", max_redirects);
+		*errors_r = sctx->errors;
+		*fatal_r = TRUE;
+		sieve_error_handler_unref(&user_ehandler);
+		sctx->mail = NULL;
+		return -1;
+	}
 
 	/* Initialize trace logging */
 	imap_filter_sieve_init_trace_log(sctx, &trace_config, &trace_log);
@@ -1057,6 +1110,10 @@ int imap_sieve_filter_run_mail(struct imap_filter_sieve_context *sctx,
 		   error instead. */
 		sieve_internal_error(user_ehandler, NULL, NULL);
 	}
+
+	/* Count this message towards the cumulative FILTER redirect limit */
+	if (estatus.message_forwarded)
+		sctx->redirect_count++;
 
 	*have_warnings_r = (sieve_get_warnings(user_ehandler) > 0);
 	*have_changes_r = estatus.significant_action_executed;

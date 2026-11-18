@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "buffer.h"
@@ -21,7 +20,7 @@ managesieve_settings_verify(void *_set, pool_t pool, const char **error_r);
 struct service_settings managesieve_settings_service_settings = {
 	.name = "managesieve",
 	.protocol = "sieve",
-	.type = "",
+	.type = "client",
 	.executable = "managesieve",
 	.user = "",
 	.group = "",
@@ -66,7 +65,7 @@ const struct setting_keyvalue managesieve_settings_service_settings_defaults[] =
 
 static struct setting_define managesieve_setting_defines[] = {
 	DEF(BOOL, verbose_proctitle),
-	DEF(STR, rawlog_dir),
+	DEF(PATH_DIR, rawlog_dir),
 
 	DEF(SIZE, managesieve_max_line_length),
 	DEF(STR, managesieve_implementation_string),

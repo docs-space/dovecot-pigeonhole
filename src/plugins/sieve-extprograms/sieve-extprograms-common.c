@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "lib-signals.h"
@@ -336,6 +335,13 @@ int sieve_extprogram_command_read_operands(
 	/*
 	 * Check operands
 	 */
+
+	if (!sieve_extprogram_name_is_valid(*pname_r)) {
+		sieve_runtime_error(renv, NULL,
+			"specified program name '%s' is invalid",
+			str_sanitize(str_c(*pname_r), 128));
+		return SIEVE_EXEC_FAILURE;
+	}
 
 	arg = NULL;
 	while (*args_list_r != NULL &&

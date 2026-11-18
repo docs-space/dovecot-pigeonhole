@@ -13,10 +13,6 @@
  * Binary file
  */
 
-enum SIEVE_BINARY_FLAGS {
-	SIEVE_BINARY_FLAG_RESOURCE_LIMIT = BIT(0),
-};
-
 struct sieve_binary_header {
 	uint32_t magic;
 	uint16_t version_major;
@@ -26,10 +22,11 @@ struct sieve_binary_header {
 	uint32_t hdr_size;
 	uint32_t flags;
 
-	struct {
-		uint64_t update_time;
-		uint32_t cpu_time_msecs;
-	} resource_usage;
+	/* Resource usage tracking moved to per-user sieve-rusage file. These
+	   fields are kept zeroed and present only for on-disk format
+	   compatibility with older .svbin files. */
+	uint64_t unused_update_time;
+	uint32_t unused_cpu_time_msecs;
 };
 
 struct sieve_binary_file {
@@ -97,6 +94,12 @@ struct sieve_binary {
 	struct sieve_binary_file *file;
 	struct sieve_binary_header header;
 	struct sieve_resource_usage rusage;
+
+	/* Cumulative CPU usage loaded from per-user sieve-rusage file */
+	struct {
+		time_t update_time;
+		uint32_t cpu_time_msecs;
+	} persisted_rusage;
 
 	/* When the binary is loaded into memory or when it is being constructed
 	   by the generator, extensions can be associated to the binary. The

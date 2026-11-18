@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "str.h"
@@ -641,6 +640,18 @@ bool sieve_validator_extension_load(struct sieve_validator *valdtr,
 		reg->required = reg->required || required;
 		if (reg->arg == NULL)
 			reg->arg = ext_arg;
+
+		if (reg->loaded) {
+			/* Already loaded successfully before, e.g. because the
+			   script requires the same extension more than once.
+			   Loading it again would duplicate the validator state
+			   it registers, such as the default argument override
+			   chain, which is walked recursively while validating
+			   arguments. */
+			sieve_ast_extension_link(valdtr->ast, ext,
+						 reg->required);
+			return TRUE;
+		}
 	}
 
 	if (extdef->validator_load != NULL &&
@@ -805,6 +816,13 @@ void sieve_validator_argument_override(struct sieve_validator *valdtr,
 				       const struct sieve_argument_def *arg_def)
 {
 	struct sieve_default_argument *arg;
+
+	if (valdtr->default_arguments[type].arg_def == arg_def &&
+	    valdtr->default_arguments[type].ext == ext) {
+		/* Already the active override; don't extend the overrides
+		   chain with a duplicate. */
+		return;
+	}
 
 	if (valdtr->default_arguments[type].arg_def != NULL) {
 		arg = p_new(valdtr->pool, struct sieve_default_argument, 1);

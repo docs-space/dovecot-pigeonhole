@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "str.h"
@@ -371,6 +370,68 @@ void sieve_act_store_get_storage_error(const struct sieve_action_exec_env *aenv,
 						&trans->error_code));
 }
 
+int sieve_act_store_create_error_status(
+	const struct sieve_action_exec_env *aenv, enum mail_error error_code)
+{
+	const struct sieve_execute_env *eenv = aenv->exec_env;
+
+	switch (error_code) {
+	case MAIL_ERROR_NONE:
+		return SIEVE_EXEC_OK;
+	case MAIL_ERROR_TEMP:
+		return SIEVE_EXEC_TEMP_FAILURE;
+	case MAIL_ERROR_PERM:
+		/* The mailbox cannot be created because of insufficient
+		   permissions. This is a permanent condition. For a user's
+		   personal script, fall through to implicit keep rather than
+		   deferring the message. For a global (administrator-defined)
+		   script, defer instead, so that the administrator notices the
+		   script is behaving in a way they did not intend. */
+		if ((eenv->flags & SIEVE_EXECUTE_FLAG_NOGLOBAL) != 0)
+			return SIEVE_EXEC_FAILURE;
+		return SIEVE_EXEC_TEMP_FAILURE;
+	default:
+		return SIEVE_EXEC_FAILURE;
+	}
+}
+
+int sieve_act_store_create_mailbox(const struct sieve_action_exec_env *aenv,
+				   struct act_store_transaction *trans)
+{
+	const struct sieve_execute_env *eenv = aenv->exec_env;
+	struct mailbox *box = trans->box;
+
+	trans->error = NULL;
+	trans->error_code = MAIL_ERROR_NONE;
+
+	/* Create mailbox */
+	if (mailbox_create(box, NULL, FALSE) < 0) {
+		sieve_act_store_get_storage_error(aenv, trans);
+		if (trans->error_code != MAIL_ERROR_EXISTS) {
+			return sieve_act_store_create_error_status(
+				aenv, trans->error_code);
+		}
+		/* Lost a race with another session; the mailbox exists now. */
+		trans->error = NULL;
+		trans->error_code = MAIL_ERROR_NONE;
+	}
+
+	/* Subscribe to it if necessary */
+	if (eenv->scriptenv->mailbox_autosubscribe) {
+		(void)mailbox_list_set_subscribed(
+			mailbox_get_namespace(box)->list,
+			mailbox_get_name(box), TRUE);
+	}
+
+	/* Try opening again */
+	if (mailbox_open(box) < 0) {
+		sieve_act_store_get_storage_error(aenv, trans);
+		return sieve_act_store_create_error_status(
+			aenv, trans->error_code);
+	}
+	return SIEVE_EXEC_OK;
+}
+
 static bool
 act_store_mailbox_alloc(const struct sieve_action_exec_env *aenv,
 		        const char *mailbox, struct mailbox **box_r,
@@ -395,10 +456,6 @@ act_store_mailbox_alloc(const struct sieve_action_exec_env *aenv,
 		return FALSE;
 	}
 
-	if (eenv->scriptenv->mailbox_autocreate)
-		flags |= MAILBOX_FLAG_AUTO_CREATE;
-	if (eenv->scriptenv->mailbox_autosubscribe)
-		flags |= MAILBOX_FLAG_AUTO_SUBSCRIBE;
 	*box_r = box = mailbox_alloc_for_user(eenv->scriptenv->user, mailbox,
 					      flags);
 	*storage = mailbox_get_storage(box);
@@ -599,6 +656,16 @@ act_store_execute(const struct sieve_action_exec_env *aenv, void *tr_context,
 			e_debug(aenv->event, "Failed to open mailbox %s: %s",
 				trans->mailbox_identifier, trans->error);
 		}
+	}
+
+	/* Create the mailbox if it does not exist yet and autocreation is
+	   enabled (e.g. lda_mailbox_autocreate=yes). The :create side effect
+	   creates it earlier; this handles a plain fileinto. */
+	if (trans->error_code == MAIL_ERROR_NOTFOUND &&
+	    eenv->scriptenv->mailbox_autocreate) {
+		int cstatus = sieve_act_store_create_mailbox(aenv, trans);
+		if (cstatus != SIEVE_EXEC_OK)
+			return cstatus;
 	}
 
 	/* Exit early if transaction already failed */
@@ -944,18 +1011,27 @@ sieve_action_do_reject_mail(const struct sieve_action_exec_env *aenv,
 	string_t *hdr;
 	int ret;
 
+	/* Open SMTP transport */
 	sender = sieve_message_get_sender(aenv->msgctx);
 	orig_recipient = msgdata->envelope.rcpt_params->orcpt.addr;
 
-	sctx = sieve_smtp_start_single(senv, sender, NULL, &output);
-
-	/* Just to be sure */
-	if (sctx == NULL) {
+	ret = sieve_smtp_start_single(senv, sender, NULL,
+				      &output, &sctx, &error);
+	if (ret == 0) {
 		sieve_result_global_warning(
 			aenv, "reject action has no means to send mail");
 		return SIEVE_EXEC_OK;
 	}
+	if (ret < 0) {
+		sieve_result_critical(
+			aenv, "failed to send rejection message",
+			"failed to send rejection message to <%s>: %s",
+			smtp_address_encode(sender),
+			str_sanitize(error, 512));
+		return SIEVE_EXEC_TEMP_FAILURE;
+	}
 
+	/* Compose message */
 	new_msgid = sieve_message_get_new_id(svinst);
 	boundary = t_strdup_printf("%s/%s", my_pid, svinst->hostname);
 

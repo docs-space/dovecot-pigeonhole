@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "unichar.h"
@@ -201,12 +200,45 @@ managesieve_parser_save_arg(struct managesieve_parser *parser,
 	parser->cur_type = ARG_PARSE_NONE;
 }
 
-static bool is_valid_atom_char(struct managesieve_parser *parser, char chr)
+static bool managesieve_parser_open_list(struct managesieve_parser *parser)
 {
-	if (IS_ATOM_SPECIAL((unsigned char)chr)) {
+	if (parser->list_arg != NULL) {
+		parser->error = "Nested lists not allowed";
+		return FALSE;
+	}
+
+	parser->list_arg = managesieve_arg_create(parser);
+	parser->list_arg->type = MANAGESIEVE_ARG_LIST;
+	p_array_init(&parser->list_arg->_data.list, parser->pool,
+		     LIST_INIT_COUNT);
+	parser->cur_list = &parser->list_arg->_data.list;
+	return TRUE;
+}
+
+static bool managesieve_parser_close_list(struct managesieve_parser *parser)
+{
+	struct managesieve_arg *arg;
+
+	if (parser->list_arg == NULL) {
+		parser->error = "Unexpected ')'";
+		return FALSE;
+	}
+
+	arg = managesieve_arg_create(parser);
+	arg->type = MANAGESIEVE_ARG_EOL;
+
+	parser->list_arg = NULL;
+	parser->cur_list = &parser->root_list;
+	return TRUE;
+}
+
+static bool
+is_valid_atom_char(struct managesieve_parser *parser, unsigned char chr)
+{
+	if (IS_ATOM_SPECIAL(chr)) {
 		parser->error = "Invalid characters in atom";
 		return FALSE;
-	} else if ((((unsigned char)chr) & 0x80) != 0) {
+	} else if ((chr & 0x80) != 0) {
 		parser->error = "8bit data in atom";
 		return FALSE;
 	}
@@ -347,9 +379,9 @@ managesieve_parser_read_literal(struct managesieve_parser *parser,
 			return FALSE;
 		}
 
-		if (parser->literal_size >= ((uoff_t)-1 / 10)) {
-			if (parser->literal_size > ((uoff_t)-1 / 10) ||
-			    (uoff_t)(data[i] - '0') > ((uoff_t)-1 % 10)) {
+		if (parser->literal_size >= (UOFF_T_MAX / 10)) {
+			if (parser->literal_size > (UOFF_T_MAX / 10) ||
+			    (uoff_t)(data[i] - '0') > (UOFF_T_MAX % 10)) {
 				parser->error = "Literal size too large";
 				return FALSE;
 			}
@@ -442,6 +474,15 @@ static bool managesieve_parser_read_arg(struct managesieve_parser *parser)
 
 		switch (data[0]) {
 		case '\r':
+			if (data_size == 1) {
+				/* Wait for LF */
+				return FALSE;
+			}
+			if (data[1] != '\n') {
+				parser->error = "CR sent without LF";
+				return FALSE;
+			}
+			/* Fall through */
 		case '\n':
 			/* Unexpected end of line */
 			parser->eol = TRUE;
@@ -455,6 +496,22 @@ static bool managesieve_parser_read_arg(struct managesieve_parser *parser)
 			parser->literal_size = 0;
 			parser->literal_nonsync = FALSE;
 			break;
+		case '(':
+		case ')':
+			if ((parser->flags & MANAGESIEVE_PARSE_FLAG_LIST) == 0) {
+				/* Fails as an invalid atom character */
+				return is_valid_atom_char(parser, data[0]);
+			}
+			if (data[0] == '(') {
+				if (!managesieve_parser_open_list(parser))
+					return FALSE;
+				break;
+			}
+			if (!managesieve_parser_close_list(parser))
+				return FALSE;
+			/* The list argument is finished */
+			parser->cur_pos++;
+			return TRUE;
 		default:
 			if (!is_valid_atom_char(parser, data[0]))
 				return FALSE;
@@ -525,6 +582,12 @@ finish_line(struct managesieve_parser *parser, unsigned int count,
 	i_stream_skip(parser->input, parser->cur_pos);
 	parser->cur_pos = 0;
 
+	if (parser->list_arg != NULL) {
+		parser->error = "Missing ')'";
+		*args_r = NULL;
+		return -1;
+	}
+
 	/* Fill the missing parameters with NILs */
 	while (count > array_count(&parser->root_list)) {
 		arg = array_append_space(&parser->root_list);
@@ -583,12 +646,15 @@ int managesieve_parser_finish_line(struct managesieve_parser *parser,
 	int ret;
 
 	ret = managesieve_parser_read_args(parser, count, flags, args_r);
-	if (ret == -2) {
-		/* We should have noticed end of everything except atom */
-		if (parser->cur_type == ARG_PARSE_ATOM) {
-			data = i_stream_get_data(parser->input, &data_size);
-			managesieve_parser_save_arg(parser, data, data_size);
-		}
+	if (ret != -2) {
+		/* Error, or the line was already finished */
+		return ret;
+	}
+
+	/* We should have noticed end of everything except atom */
+	if (parser->cur_type == ARG_PARSE_ATOM) {
+		data = i_stream_get_data(parser->input, &data_size);
+		managesieve_parser_save_arg(parser, data, data_size);
 	}
 	return finish_line(parser, count, args_r);
 }
@@ -648,7 +714,7 @@ quoted_string_istream_read_parent(struct quoted_string_istream *qsstream,
 			if (ret == -1 && stream->istream.stream_errno == 0) {
 				io_stream_set_error(&stream->iostream,
 					"Quoted string ends without closing quotes");
-				stream->istream.stream_errno = EPIPE;
+				stream->istream.stream_errno = EINVAL;
 			}
 			return ret;
 		}
@@ -683,7 +749,7 @@ static ssize_t quoted_string_istream_read(struct istream_private *stream)
 	extra = 0;
 
 	data = i_stream_get_data(stream->parent, &size);
-	for (i = 0; i < size && dest < stream->buffer_size;) {
+	for (i = 0; i < size && extra == 0 && dest < stream->buffer_size;) {
 		if (data[i] == '"') {
 			i++;
 			qsstream->str_end = TRUE;
@@ -761,5 +827,6 @@ quoted_string_istream_create(struct managesieve_parser *parser)
 	qsstream->istream.istream.blocking = parser->input->blocking;
 	qsstream->istream.istream.seekable = FALSE;
 	return i_stream_create(&qsstream->istream, parser->input,
-			       i_stream_get_fd(parser->input), 0);
+			       i_stream_get_fd(parser->input),
+			       ISTREAM_HIDDEN_INPUTS_NONE, 0);
 }

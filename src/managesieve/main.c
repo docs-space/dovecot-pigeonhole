@@ -1,11 +1,8 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "buffer.h"
 #include "ioloop.h"
-#include "istream.h"
-#include "istream-concat.h"
 #include "ostream.h"
 #include "path-util.h"
 #include "str.h"
@@ -31,8 +28,6 @@
 
 #define IS_STANDALONE() \
         (getenv(MASTER_IS_PARENT_ENV) == NULL)
-
-#define MANAGESIEVE_DIE_IDLE_SECS 10
 
 static bool verbose_proctitle = FALSE;
 static struct mail_storage_service_ctx *storage_service;
@@ -81,49 +76,13 @@ void managesieve_refresh_proctitle(void)
 	process_title_set(str_c(title));
 }
 
-static void client_kill_idle(struct client *client)
-{
-	mail_storage_service_io_activate_user(client->user->service_user);
-	client_send_bye(client, MASTER_SERVICE_SHUTTING_DOWN_MSG".");
-	client_destroy(client, MASTER_SERVICE_SHUTTING_DOWN_MSG);
-}
-
 static void managesieve_die(void)
 {
-	struct client *client, *next;
-	time_t last_io, now = time(NULL);
-	time_t stop_timestamp = now - MANAGESIEVE_DIE_IDLE_SECS;
-	unsigned int stop_msecs;
-
-	for (client = managesieve_clients; client != NULL; client = next) {
-		next = client->next;
-
-		last_io = I_MAX(client->last_input, client->last_output);
-		if (last_io <= stop_timestamp)
-			client_kill_idle(client);
-		else {
-			timeout_remove(&client->to_idle);
-			stop_msecs = (last_io - stop_timestamp) * 1000;
-			client->to_idle = timeout_add(stop_msecs,
-						      client_kill_idle, client);
-		}
-	}
-}
-
-static void client_add_istream_prefix(struct client *client,
-				      const buffer_t *input)
-{
-	struct istream *inputs[] = {
-		i_stream_create_copy_from_data(input->data, input->used),
-		client->input,
-		NULL
-	};
-	client->input = i_stream_create_concat(inputs);
-	i_stream_copy_fd(client->input, inputs[1]);
-	i_stream_unref(&inputs[0]);
-	i_stream_unref(&inputs[1]);
-
-	i_stream_set_input_pending(client->input, TRUE);
+	/* shutdown_clients_timeout has expired, or the master process wants
+	   the clients disconnected right away. Either way the waiting is over,
+	   so disconnect also the clients that are in the middle of a
+	   command. */
+	clients_destroy_all();
 }
 
 static void client_logged_in(struct client *client)
@@ -181,14 +140,12 @@ client_create_from_input(const struct mail_storage_service_input *input,
 		verbose_proctitle = TRUE;
 
 	if (client_create(fd_in, fd_out, input->session_id, mail_user, set,
-			  &client, client_error_r, error_r) < 0) {
+			  input_buf, &client, client_error_r, error_r) < 0) {
 		settings_free(set);
 		mail_user_unref(&mail_user);
 		event_unref(&event);
 		return -1;
 	}
-	if (input_buf != NULL && input_buf->used > 0)
-		client_add_istream_prefix(client, input_buf);
 	client_create_finish(client);
 	T_BEGIN {
 		client_logged_in(client);

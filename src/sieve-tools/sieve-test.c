@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "lib-signals.h"
@@ -54,17 +53,19 @@ static void print_help(void)
  * Dummy SMTP session
  */
 
-static void *
+static int
 sieve_smtp_start(const struct sieve_script_env *senv ATTR_UNUSED,
-		 const struct smtp_address *mail_from)
+		 const struct smtp_address *mail_from,
+		 void **handle_r, const char **error_r ATTR_UNUSED)
 {
 	struct ostream *output;
 
 	i_info("sending message from <%s>:", smtp_address_encode(mail_from));
 
-	output = o_stream_create_fd(STDOUT_FILENO, (size_t)-1);
+	output = o_stream_create_fd(STDOUT_FILENO, SIZE_MAX);
 	o_stream_set_no_error_handling(output, TRUE);
-	return output;
+	*handle_r = output;
+	return 0;
 }
 
 static void

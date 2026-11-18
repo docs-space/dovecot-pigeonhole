@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "ioloop.h"
@@ -8,6 +7,7 @@
 #include "hostpid.h"
 #include "net.h"
 #include "istream.h"
+#include "istream-concat.h"
 #include "ostream.h"
 #include "iostream.h"
 #include "iostream-rawlog.h"
@@ -85,9 +85,26 @@ client_get_storage(struct sieve_instance *svinst, struct mail_user *user,
 	return 0;
 }
 
+static void
+client_add_istream_prefix(struct client *client, const buffer_t *input)
+{
+	struct istream *inputs[] = {
+		i_stream_create_copy_from_data(input->data, input->used),
+		client->input,
+		NULL
+	};
+	client->input = i_stream_create_concat(inputs);
+	i_stream_copy_fd(client->input, inputs[1]);
+	i_stream_unref(&inputs[0]);
+	i_stream_unref(&inputs[1]);
+
+	i_stream_set_input_pending(client->input, TRUE);
+}
+
 int client_create(int fd_in, int fd_out, const char *session_id,
 		  struct mail_user *user,
 		  const struct managesieve_settings *set,
+		  const buffer_t *input_buf,
 		  struct client **client_r, const char **client_error_r,
 		  const char **error_r)
 {
@@ -139,13 +156,20 @@ int client_create(int fd_in, int fd_out, const char *session_id,
 	client->fd_out = fd_out;
 	client->input = i_stream_create_fd(
 		fd_in, set->managesieve_max_line_length);
-	client->output = o_stream_create_fd(fd_out, (size_t)-1);
+	client->output = o_stream_create_fd(fd_out, SIZE_MAX);
 
 	o_stream_set_no_error_handling(client->output, TRUE);
 	i_stream_set_name(client->input, "<managesieve client>");
 	o_stream_set_name(client->output, "<managesieve client>");
 
 	o_stream_set_flush_callback(client->output, client_output, client);
+
+	/* Prepend the input that the login process had already read. This must
+	   happen before hook_client_created(), so that plugins wrapping
+	   client->input also see the commands that the client pipelined with
+	   the authentication. */
+	if (input_buf != NULL && input_buf->used > 0)
+		client_add_istream_prefix(client, input_buf);
 
 	client->last_input = ioloop_time;
 	client->to_idle = timeout_add(CLIENT_IDLE_TIMEOUT_MSECS,

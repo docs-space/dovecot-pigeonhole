@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 /* Notify method mailto
  * --------------------
@@ -41,13 +40,6 @@
 
 #include "uri-mailto.h"
 #include "ntfy-mailto-settings.h"
-
-/*
- * Configuration
- */
-
-#define NTFY_MAILTO_MAX_RECIPIENTS  8
-#define NTFY_MAILTO_MAX_HEADERS     16
 
 /*
  * Mailto notification method
@@ -155,6 +147,14 @@ struct ntfy_mailto_context {
 	const struct ntfy_mailto_settings *set;
 };
 
+static inline const struct ntfy_mailto_settings *
+ntfy_mailto_get_settings(const struct sieve_enotify_env *nenv)
+{
+	const struct ntfy_mailto_context *mtctx = nenv->method->context;
+
+	return mtctx->set;
+}
+
 static int
 ntfy_mailto_load(const struct sieve_enotify_method *nmth, void **context_r)
 {
@@ -238,13 +238,14 @@ static bool
 ntfy_mailto_compile_check_uri(const struct sieve_enotify_env *nenv,
 			      const char *uri ATTR_UNUSED, const char *uri_body)
 {
+	const struct ntfy_mailto_settings *set = ntfy_mailto_get_settings(nenv);
 	struct ntfy_mailto_uri_env nmuenv;
 	bool result;
 
 	ntfy_mailto_uri_env_init(&nmuenv, nenv);
 	result = uri_mailto_validate(
 		uri_body, _reserved_headers, _unique_headers,
-		NTFY_MAILTO_MAX_RECIPIENTS, NTFY_MAILTO_MAX_HEADERS,
+		set->max_recipients, set->max_headers,
 		&nmuenv.uri_log);
 	ntfy_mailto_uri_env_deinit(&nmuenv);
 
@@ -284,13 +285,14 @@ struct ntfy_mailto_runtime_env {
 
 static const char *
 ntfy_mailto_runtime_get_notify_capability(
-	const struct sieve_enotify_env *nenv ATTR_UNUSED,
+	const struct sieve_enotify_env *nenv,
 	const char *uri ATTR_UNUSED, const char *uri_body,
 	const char *capability)
 {
+	const struct ntfy_mailto_settings *set = ntfy_mailto_get_settings(nenv);
+
 	if (!uri_mailto_validate(uri_body, _reserved_headers, _unique_headers,
-				 NTFY_MAILTO_MAX_RECIPIENTS,
-				 NTFY_MAILTO_MAX_HEADERS, NULL))
+				 set->max_recipients, set->max_headers, NULL))
 		return NULL;
 
 	if (strcasecmp(capability, "online") == 0)
@@ -300,12 +302,13 @@ ntfy_mailto_runtime_get_notify_capability(
 }
 
 static bool
-ntfy_mailto_runtime_check_uri(const struct sieve_enotify_env *nenv ATTR_UNUSED,
+ntfy_mailto_runtime_check_uri(const struct sieve_enotify_env *nenv,
 			      const char *uri ATTR_UNUSED, const char *uri_body)
 {
+	const struct ntfy_mailto_settings *set = ntfy_mailto_get_settings(nenv);
+
 	return uri_mailto_validate(uri_body, _reserved_headers, _unique_headers,
-				   NTFY_MAILTO_MAX_RECIPIENTS,
-				   NTFY_MAILTO_MAX_HEADERS, NULL);
+				   set->max_recipients, set->max_headers, NULL);
 }
 
 static bool
@@ -316,6 +319,7 @@ ntfy_mailto_runtime_check_operands(const struct sieve_enotify_env *nenv,
 				   string_t *from, pool_t context_pool,
 				   void **method_context)
 {
+	const struct ntfy_mailto_settings *set = ntfy_mailto_get_settings(nenv);
 	struct ntfy_mailto_action_context *mtactx;
 	struct uri_mailto *parsed_uri;
 	const struct smtp_address *address;
@@ -348,8 +352,7 @@ ntfy_mailto_runtime_check_operands(const struct sieve_enotify_env *nenv,
 	ntfy_mailto_uri_env_init(&nmuenv, nenv);
 	parsed_uri = uri_mailto_parse(uri_body, context_pool,
 				      _reserved_headers, _unique_headers,
-				      NTFY_MAILTO_MAX_RECIPIENTS,
-				      NTFY_MAILTO_MAX_HEADERS,
+				      set->max_recipients, set->max_headers,
 				      &nmuenv.uri_log);
 	ntfy_mailto_uri_env_deinit(&nmuenv);
 
@@ -545,14 +548,6 @@ ntfy_mailto_send(const struct sieve_enotify_exec_env *nenv,
 		return 0;
 	}
 
-	/* Just to be sure */
-	if (!sieve_smtp_available(senv)) {
-		sieve_enotify_global_warning(
-			nenv,
-			"notify mailto method has no means to send mail");
-		return 0;
-	}
-
 	/* Determine which sender to use
 
 	   From RFC 5436, Section 2.3:
@@ -589,34 +584,6 @@ ntfy_mailto_send(const struct sieve_enotify_exec_env *nenv,
 		}
 	}
 
-	/* Determine message from address */
-	if (from == NULL) {
-		if (from_smtp == NULL)
-			from = sieve_get_postmaster_address(senv);
-		else {
-			from = t_strdup_printf("<%s>",
-				smtp_address_encode(from_smtp));
-		}
-	}
-
-	/* Determine subject */
-	if (nact->message != NULL) {
-		subject = str_sanitize_utf8(
-			nact->message, SIEVE_MAX_SUBJECT_HEADER_CODEPOINTS);
-	} else if (subject == NULL) {
-		const char *const *hsubject;
-
-		/* Fetch subject from original message */
-		if (mail_get_headers_utf8(msgdata->mail, "subject",
-					  &hsubject) > 0) {
-			subject = str_sanitize_utf8(
-				t_strdup_printf("Notification: %s", hsubject[0]),
-				SIEVE_MAX_SUBJECT_HEADER_CODEPOINTS);
-		} else {
-			subject = "Notification: (no subject)";
-		}
-	}
-
 	/* Compose To and Cc headers */
 	to = NULL;
 	cc = NULL;
@@ -647,6 +614,49 @@ ntfy_mailto_send(const struct sieve_enotify_exec_env *nenv,
 					recipients[i].address));
 		} else if (i == 3) {
 			str_printfa(all, ", ... (%u total)", count);
+		}
+	}
+
+	/* Open SMTP transport */
+	ret = sieve_smtp_start(senv, from_smtp, &sctx, &error);
+	if (ret == 0) {
+		sieve_enotify_global_warning(
+			nenv, "notify mailto method has no means to send mail");
+		return 0;
+	}
+	if (ret < 0) {
+		sieve_enotify_critical(
+			nenv, "failed to send mail notification",
+			"failed to send mail notification to <%s>: %s",
+			str_c(all), str_sanitize(error, 512));
+		return -1;
+	}
+
+	/* Determine message from address */
+	if (from == NULL) {
+		if (from_smtp == NULL)
+			from = sieve_get_postmaster_address(senv);
+		else {
+			from = t_strdup_printf("<%s>",
+				smtp_address_encode(from_smtp));
+		}
+	}
+
+	/* Determine subject */
+	if (nact->message != NULL) {
+		subject = str_sanitize_utf8(
+			nact->message, SIEVE_MAX_SUBJECT_HEADER_CODEPOINTS);
+	} else if (subject == NULL) {
+		const char *const *hsubject;
+
+		/* Fetch subject from original message */
+		if (mail_get_headers_utf8(msgdata->mail, "subject",
+					  &hsubject) > 0) {
+			subject = str_sanitize_utf8(
+				t_strdup_printf("Notification: %s", hsubject[0]),
+				SIEVE_MAX_SUBJECT_HEADER_CODEPOINTS);
+		} else {
+			subject = "Notification: (no subject)";
 		}
 	}
 
@@ -722,8 +732,6 @@ ntfy_mailto_send(const struct sieve_enotify_exec_env *nenv,
 
 		str_append(msg, "\r\nNotification of new message.\r\n");
 	}
-
-	sctx = sieve_smtp_start(senv, from_smtp);
 
 	/* Send message to all recipients */
 	for (i = 0; i < count; i++)

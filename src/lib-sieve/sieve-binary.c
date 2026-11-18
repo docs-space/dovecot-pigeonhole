@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "str.h"
@@ -9,6 +8,7 @@
 #include "hash.h"
 #include "array.h"
 #include "ostream.h"
+#include "ioloop.h"
 #include "eacces-error.h"
 #include "safe-mkstemp.h"
 
@@ -16,6 +16,9 @@
 #include "sieve-extensions.h"
 #include "sieve-code.h"
 #include "sieve-script.h"
+#include "sieve-script-private.h"
+#include "sieve-storage-private.h"
+#include "sieve-rusage.h"
 
 #include "sieve-binary-private.h"
 
@@ -190,39 +193,61 @@ void sieve_binary_close(struct sieve_binary **_sbin)
  * Resource usage
  */
 
+static struct sieve_storage *
+sieve_binary_get_user_storage(struct sieve_binary *sbin)
+{
+	if (sbin->script == NULL)
+		return NULL;
+	if (sbin->script->storage == NULL)
+		return NULL;
+	if (sbin->script->storage->rusage_path == NULL)
+		return NULL;
+	return sbin->script->storage;
+}
+
+void sieve_binary_apply_persisted_rusage(struct sieve_binary *sbin)
+{
+	struct sieve_storage *storage = sieve_binary_get_user_storage(sbin);
+	struct sieve_resource_usage rusage;
+
+	if (storage == NULL)
+		return;
+	if (sieve_rusage_storage_load(storage, &rusage) <= 0)
+		return;
+
+	sbin->persisted_rusage.cpu_time_msecs = rusage.cpu_time_msecs;
+	sbin->persisted_rusage.update_time = ioloop_time;
+	sieve_resource_usage_init(&sbin->rusage);
+	sbin->rusage_updated = FALSE;
+}
+
 void sieve_binary_get_resource_usage(struct sieve_binary *sbin,
 				     struct sieve_resource_usage *rusage_r)
 {
-	struct sieve_binary_header *header = &sbin->header;
-	time_t update_time = header->resource_usage.update_time;
+	time_t update_time = sbin->persisted_rusage.update_time;
 	unsigned int timeout = sbin->svinst->set->resource_usage_timeout;
 
 	if (update_time != 0 && (ioloop_time - update_time) > (time_t)timeout)
-		i_zero(&header->resource_usage);
+		i_zero(&sbin->persisted_rusage);
 
 	sieve_resource_usage_init(rusage_r);
-	rusage_r->cpu_time_msecs = header->resource_usage.cpu_time_msecs;
+	rusage_r->cpu_time_msecs = sbin->persisted_rusage.cpu_time_msecs;
 	sieve_resource_usage_add(rusage_r, &sbin->rusage);
 }
 
 bool sieve_binary_check_resource_usage(struct sieve_binary *sbin)
 {
-	struct sieve_binary_header *header = &sbin->header;
 	struct sieve_resource_usage rusage;
 
 	sieve_binary_get_resource_usage(sbin, &rusage);
-
-	if (sieve_resource_usage_is_excessive(sbin->svinst, &rusage)) {
-		header->flags |= SIEVE_BINARY_FLAG_RESOURCE_LIMIT;
-		return FALSE;
-	}
-	return TRUE;
+	return !sieve_resource_usage_is_excessive(sbin->svinst, &rusage);
 }
 
 bool sieve_binary_record_resource_usage(
 	struct sieve_binary *sbin, const struct sieve_resource_usage *rusage)
 {
 	struct sieve_resource_usage rusage_total;
+	struct sieve_script *script;
 
 	if (sbin == NULL)
 		return TRUE;
@@ -237,15 +262,27 @@ bool sieve_binary_record_resource_usage(
 	e_debug(sbin->event, "Updated cumulative resource usage: %s",
 		sieve_resource_usage_get_summary(&rusage_total));
 
-	return sieve_binary_check_resource_usage(sbin);
+	if (!sieve_resource_usage_is_excessive(sbin->svinst, &rusage_total))
+		return TRUE;
+
+	/* Cumulative resource usage is only tracked for personal scripts;
+	   all callers gate this on the user's own script. */
+	script = sbin->script;
+	i_assert(script != NULL);
+	i_assert(sieve_storage_is_personal(script->storage));
+
+	e_warning(sbin->event,
+		  "Personal sieve processing disabled for script '%s': "
+		  "cumulative resource usage limit exceeded (%s)",
+		  sieve_script_label(script),
+		  sieve_resource_usage_get_summary(&rusage_total));
+	return FALSE;
 }
 
 void sieve_binary_set_resource_usage(struct sieve_binary *sbin,
 				     const struct sieve_resource_usage *rusage)
 {
-	struct sieve_binary_header *header = &sbin->header;
-
-	i_zero(&header->resource_usage);
+	i_zero(&sbin->persisted_rusage);
 	sbin->rusage = *rusage;
 	sbin->rusage_updated = TRUE;
 

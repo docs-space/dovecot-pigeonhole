@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "settings-history.h"
@@ -20,6 +19,11 @@ void pigeonhole_settings_init(void)
 		N_ELEMENTS(settings_history_pigeonhole_renames));
 	settings_history_register_defaults(settings_history_pigeonhole_defaults,
 		N_ELEMENTS(settings_history_pigeonhole_defaults));
+	settings_history_register_values(settings_history_pigeonhole_values,
+		N_ELEMENTS(settings_history_pigeonhole_values));
+	settings_history_register_deprecates(
+		settings_history_pigeonhole_deprecates,
+		N_ELEMENTS(settings_history_pigeonhole_deprecates));
 }
 
 const char *pigeonhole_settings_version = DOVECOT_ABI_VERSION;

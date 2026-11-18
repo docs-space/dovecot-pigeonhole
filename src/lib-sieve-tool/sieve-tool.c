@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "lib-signals.h"
@@ -131,7 +130,7 @@ sieve_tool_init(const char *name, int *argc, char **argv[],
 	pool_t pool;
 
 	if (no_config)
-		service_flags |= MASTER_SERVICE_FLAG_CONFIG_DEFAULTS;
+		service_flags |= MASTER_SERVICE_FLAG_CONFIG_BUILTIN;
 
 	getopt_str = t_strconcat(getopt_str, "DP:x:", NULL);
 	master_service = master_service_init(name, service_flags,

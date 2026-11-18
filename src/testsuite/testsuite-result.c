@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "ostream.h"
@@ -176,8 +175,8 @@ testsuite_result_stringlist_next_item(struct sieve_stringlist *_strlist,
 		return 0;
 
 	do {
-		if ((action = sieve_result_iterate_next(strlist->result_iter,
-							&keep)) == NULL)
+		action = sieve_result_iterate_next(strlist->result_iter, &keep);
+		if (action == NULL)
 			return 0;
 
 		strlist->pos++;

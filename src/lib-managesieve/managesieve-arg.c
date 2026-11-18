@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "str.h"
@@ -204,4 +203,3 @@ const char *managesieve_args_to_str(const struct managesieve_arg *args)
 	managesieve_write_args(str, args);
 	return str_c(str);
 }
-

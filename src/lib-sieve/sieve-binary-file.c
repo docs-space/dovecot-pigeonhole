@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "str.h"
@@ -18,6 +17,9 @@
 #include "sieve-extensions.h"
 #include "sieve-code.h"
 #include "sieve-script.h"
+#include "sieve-script-private.h"
+#include "sieve-storage-private.h"
+#include "sieve-rusage.h"
 
 #include "sieve-binary-private.h"
 
@@ -165,47 +167,16 @@ sieve_binary_file_read_header(struct sieve_binary *sbin, int fd,
 	return 0;
 }
 
-static int
-sieve_binary_file_write_header(struct sieve_binary *sbin, int fd,
-			       struct sieve_binary_header *header,
-			       enum sieve_error *error_code_r)
-{
-	ssize_t wret;
-
-	wret = pwrite(fd, header, sizeof(*header), 0);
-	if (wret < 0) {
-		e_error(sbin->event, "update: "
-			"failed to write to binary: %m");
-		*error_code_r = SIEVE_ERROR_TEMP_FAILURE;
-		return -1;
-	} else if (wret != sizeof(*header)) {
-		e_error(sbin->event, "update: "
-			"header written partially %zd/%zu",
-			wret, sizeof(*header));
-		*error_code_r = SIEVE_ERROR_TEMP_FAILURE;
-		return -1;
-	}
-	return 0;
-}
-
-static void sieve_binary_file_update_header(struct sieve_binary *sbin)
+/* The on-disk binary header carries unused resource_usage fields for
+   backward compatibility. Tracking lives in the per-user sieve-rusage file. */
+static void sieve_binary_file_zero_header_rusage(struct sieve_binary *sbin)
 {
 	struct sieve_binary_header *header = &sbin->header;
-	struct sieve_resource_usage rusage;
 
-	sieve_binary_get_resource_usage(sbin, &rusage);
-
-	i_zero(&header->resource_usage);
-	if (HAS_ALL_BITS(header->flags, SIEVE_BINARY_FLAG_RESOURCE_LIMIT) ||
-	    sieve_resource_usage_is_high(sbin->svinst, &rusage)) {
-		header->resource_usage.update_time = ioloop_time;
-		header->resource_usage.cpu_time_msecs = rusage.cpu_time_msecs;
-	}
-
+	header->unused_update_time = 0;
+	header->unused_cpu_time_msecs = 0;
 	sieve_resource_usage_init(&sbin->rusage);
 	sbin->rusage_updated = FALSE;
-
-	(void)sieve_binary_check_resource_usage(sbin);
 }
 
 /*
@@ -364,8 +335,8 @@ sieve_binary_save_to_stream(struct sieve_binary *sbin, struct ostream *stream)
 	header->blocks = blk_count;
 	header->hdr_size = sizeof(*header);
 
-	header->flags &= ENUM_NEGATE(SIEVE_BINARY_FLAG_RESOURCE_LIMIT);
-	sieve_binary_file_update_header(sbin);
+	header->flags = 0;
+	sieve_binary_file_zero_header_rusage(sbin);
 
 	if (!_save_aligned(sbin, stream, header, sizeof(*header), NULL)) {
 		e_error(sbin->event, "save: failed to save header");
@@ -882,6 +853,12 @@ _sieve_binary_open(struct sieve_binary *sbin, enum sieve_error *error_code_r)
 		return FALSE;
 	offset = sbin->header.hdr_size;
 
+	/* Resource usage tracking is no longer kept in the binary file;
+	   discard any data from older versions. */
+	sbin->header.unused_update_time = 0;
+	sbin->header.unused_cpu_time_msecs = 0;
+	sbin->header.flags = 0;
+
 	/* Load block index */
 
 	for (i = 0; i < sbin->header.blocks && result; i++) {
@@ -977,15 +954,24 @@ int sieve_binary_check_executable(struct sieve_binary *sbin,
 				  enum sieve_error *error_code_r,
 				  const char **client_error_r)
 {
+	struct sieve_resource_usage rusage;
+	struct sieve_script *script = sbin->script;
+
 	*client_error_r = NULL;
 	sieve_error_args_init(&error_code_r, NULL);
 
-	if (HAS_ALL_BITS(sbin->header.flags,
-			 SIEVE_BINARY_FLAG_RESOURCE_LIMIT)) {
-		e_debug(sbin->event,
-			"Binary execution is blocked: "
-			"Cumulative resource usage limit exceeded "
-			"(resource limit flag is set)");
+	sieve_binary_get_resource_usage(sbin, &rusage);
+	if (sieve_resource_usage_is_excessive(sbin->svinst, &rusage)) {
+		/* Cumulative resource usage is only tracked for personal
+		   scripts. */
+		i_assert(script != NULL);
+		i_assert(sieve_storage_is_personal(script->storage));
+
+		e_info(sbin->event,
+		       "Personal sieve processing disabled for script '%s': "
+		       "cumulative resource usage limit exceeded (%s)",
+		       sieve_script_label(script),
+		       sieve_resource_usage_get_summary(&rusage));
 		*error_code_r = SIEVE_ERROR_RESOURCE_LIMIT;
 		*client_error_r = "cumulative resource usage limit exceeded";
 		return 0;
@@ -997,68 +983,44 @@ int sieve_binary_check_executable(struct sieve_binary *sbin,
  * Resource usage
  */
 
-static int
-sieve_binary_file_do_update_resource_usage(
-	struct sieve_binary *sbin, int fd, enum sieve_error *error_code_r)
-{
-	struct sieve_binary_header *header = &sbin->header;
-	struct file_lock *lock;
-	const char *error;
-	int ret;
-
-	struct file_lock_settings lock_set = {
-		.lock_method = FILE_LOCK_METHOD_FCNTL,
-	};
-	ret = file_wait_lock(fd, sbin->path, F_WRLCK, &lock_set,
-			     SIEVE_BINARY_FILE_LOCK_TIMEOUT, &lock, &error);
-	if (ret <= 0) {
-		e_error(sbin->event, "%s", error);
-		*error_code_r = SIEVE_ERROR_TEMP_FAILURE;
-		return -1;
-	}
-
-	ret = sieve_binary_file_read_header(sbin, fd, header, error_code_r);
-	if (ret == 0) {
-		sieve_binary_file_update_header(sbin);
-		ret = sieve_binary_file_write_header(sbin, fd, header,
-						     error_code_r);
-	}
-
-	file_lock_free(&lock);
-
-	return ret;
-}
-
 int sieve_binary_file_update_resource_usage(struct sieve_binary *sbin,
 					    enum sieve_error *error_code_r)
 {
-	int fd, ret = 0;
+	struct sieve_storage *storage;
+	struct sieve_resource_usage delta;
 
 	sieve_error_args_init(&error_code_r, NULL);
 
 	sieve_binary_file_close(&sbin->file);
 
-	if (sbin->path == NULL)
+	if (sbin->script == NULL || sbin->script->storage == NULL ||
+	    sbin->script->storage->rusage_path == NULL) {
+		/* No per-user file: tracking discarded. */
+		sieve_resource_usage_init(&sbin->rusage);
+		sbin->rusage_updated = FALSE;
 		return 0;
-	if (sbin->header.version_major != SIEVE_BINARY_VERSION_MAJOR) {
-		return sieve_binary_save(sbin, sbin->path, TRUE, 0600,
-					 error_code_r);
+	}
+	storage = sbin->script->storage;
+
+	delta = sbin->rusage;
+
+	/* Persist only when this run consumed a meaningful amount of CPU.
+	   Critically, refused-without-running attempts (delta == 0) must not
+	   touch the file - otherwise the file's update_time would be refreshed
+	   on every blocked attempt, preventing the resource_usage_timeout from
+	   ever decaying the persisted CPU time and re-enabling the user. */
+	if (!sieve_resource_usage_is_high(sbin->svinst, &delta)) {
+		sieve_resource_usage_init(&sbin->rusage);
+		sbin->rusage_updated = FALSE;
+		return 0;
 	}
 
-	fd = sieve_binary_fd_open(sbin, sbin->path, O_RDWR, error_code_r);
-	if (fd < 0) {
-		i_assert(*error_code_r != SIEVE_ERROR_NONE);
+	if (sieve_rusage_storage_add(storage, &delta) < 0) {
+		*error_code_r = SIEVE_ERROR_TEMP_FAILURE;
 		return -1;
 	}
 
-	ret = sieve_binary_file_do_update_resource_usage(sbin, fd,
-							 error_code_r);
-	i_assert(ret == 0 || *error_code_r != SIEVE_ERROR_NONE);
-
-	if (close(fd) < 0) {
-		e_error(sbin->event, "update: "
-			"failed to close: close() failed: %m");
-	}
-
-	return ret;
+	sieve_resource_usage_init(&sbin->rusage);
+	sbin->rusage_updated = FALSE;
+	return 0;
 }

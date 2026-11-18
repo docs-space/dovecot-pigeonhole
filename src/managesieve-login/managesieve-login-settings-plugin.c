@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "config-parser-private.h"
@@ -62,6 +61,7 @@ dump_capability(struct config_parser_context *ctx,
 	struct sieve_environment svenv = {
 		.home_dir = "/tmp",
 		.event_parent = event,
+		.flags = SIEVE_FLAG_DUMP_CAPABILITIES,
 	};
 	if (sieve_init(&svenv, NULL, NULL, FALSE, &svinst) < 0) {
 		*error_r = "Failed to initialize Sieve";

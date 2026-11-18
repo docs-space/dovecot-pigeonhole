@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "array.h"
@@ -18,6 +17,9 @@
 
 #include "sieve-script-private.h"
 #include "sieve-storage-private.h"
+#include "sieve-rusage.h"
+#include "storage/file/sieve-file-storage-settings.h"
+#include "storage/dict/sieve-dict-storage-settings.h"
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -52,6 +54,13 @@ void sieve_storages_init(struct sieve_instance *svinst)
 	svinst->storage_reg = p_new(svinst->pool,
 				    struct sieve_storage_class_registry, 1);
 	p_array_init(&svinst->storage_reg->storage_classes, svinst->pool, 8);
+
+	/* Register the infos that define the storage filters, so the
+	   settings can be overridden also without a configuration (e.g.
+	   sieve_script/name/sieve_script_dict/dict) */
+	settings_info_register(&sieve_storage_setting_parser_info);
+	settings_info_register(&sieve_file_storage_setting_parser_info);
+	settings_info_register(&sieve_dict_storage_setting_parser_info);
 
 	sieve_storage_class_register(svinst, &sieve_file_storage);
 	sieve_storage_class_register(svinst, &sieve_dict_storage);
@@ -780,6 +789,7 @@ int sieve_storage_create_personal(struct sieve_instance *svinst,
 	if (ret == 0) {
 		i_assert(storage->is_personal);
 		(void)sieve_storage_sync_init(storage, user);
+		sieve_rusage_storage_init(storage, user);
 	} else if (*error_code_r != SIEVE_ERROR_TEMP_FAILURE &&
 		   (flags & SIEVE_STORAGE_FLAG_SYNCHRONIZING) == 0 &&
 		   (flags & SIEVE_STORAGE_FLAG_READWRITE) == 0) {
@@ -1548,7 +1558,8 @@ int sieve_storage_save_finish(struct sieve_storage_save_context *sctx)
 	bool was_failed = sctx->failed;
 	int ret;
 
-	sieve_storage_clear_error(storage);
+	if (!was_failed)
+		sieve_storage_clear_error(storage);
 
 	i_assert(!sctx->finished);
 	sctx->finished = TRUE;

@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "login-common.h"
 #include "base64.h"
@@ -27,7 +26,7 @@ const char *client_authenticate_get_capabilities(struct client *client)
 	string_t *str;
 
 	str = t_str_new(128);
-	mech = sasl_server_get_advertised_mechs(client, &count);
+	mech = sasl_proxy_get_advertised_mechs(client, &count);
 
 	for (i = 0; i < count; i++) {
 		if (i > 0)

@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 /* NOTE: this file also contains the checkscript command due to its obvious
    similarities.
@@ -450,9 +449,17 @@ static bool cmd_putscript_continue_script(struct client_command_context *cmd)
 				return TRUE;
 			}
 
-			ret = i_stream_read(ctx->input);
-			if ((ret != -1 || ctx->input->stream_errno != EINVAL ||
-			     client->input->eof) &&
+			/* Pre-read the input to check for user-caused issues
+			   that are best not handled by the storage driver,
+			   because that usually causes useless errors being
+			   logged. */
+			do {
+				ret = i_stream_read(ctx->input);
+			} while (!ctx->script_size_valid && ret > 0);
+			/* Continue saving with the pre-buffered data when
+			   successful so far. */
+			if ((ret != -1 || client->input->eof) &&
+			    ctx->input->stream_errno != EINVAL &&
 			    sieve_storage_save_continue(ctx->save_ctx) < 0) {
 				/* We still have to finish reading the script
 			   	   from client.
@@ -476,8 +483,7 @@ static bool cmd_putscript_continue_script(struct client_command_context *cmd)
 		bool all_written = FALSE;
 
 		if (!ctx->script_size_valid) {
-			if (!client->input->eof &&
-			    ctx->input->stream_errno == EINVAL) {
+			if (ctx->input->stream_errno == EINVAL) {
 				client_send_command_error(
 					cmd, t_strdup_printf(
 						"Invalid input: %s",

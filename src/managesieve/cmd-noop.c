@@ -1,5 +1,4 @@
-/* Copyright (c) 2002-2018 Pigeonhole authors, see the included COPYING file
- */
+/* Copyright (c) Pigeonhole authors, see top-level COPYING file */
 
 #include "lib.h"
 #include "str.h"
@@ -8,7 +7,6 @@
 
 #include "managesieve-common.h"
 #include "managesieve-commands.h"
-
 
 bool cmd_noop(struct client_command_context *cmd)
 {
@@ -43,4 +41,3 @@ bool cmd_noop(struct client_command_context *cmd)
 	client_send_okresp(client, str_c(resp_code), "Done");
 	return TRUE;
 }
-

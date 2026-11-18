@@ -152,6 +152,7 @@ test_cases = \
 	tests/extensions/enotify/errors.svtest \
 	tests/extensions/enotify/execute.svtest \
 	tests/extensions/enotify/mailto.svtest \
+	tests/extensions/enotify/limits.svtest \
 	tests/extensions/environment/basic.svtest \
 	tests/extensions/environment/rfc.svtest \
 	tests/extensions/mailbox/errors.svtest \
@@ -170,10 +171,12 @@ test_cases = \
 	tests/extensions/ihave/restrictions.svtest \
 	tests/extensions/editheader/addheader.svtest \
 	tests/extensions/editheader/deleteheader.svtest \
+	tests/extensions/editheader/deleteheader-snapshot.svtest \
 	tests/extensions/editheader/alternating.svtest \
 	tests/extensions/editheader/utf8.svtest \
 	tests/extensions/editheader/protected.svtest \
 	tests/extensions/editheader/errors.svtest \
+	tests/extensions/editheader/nul-value.svtest \
 	tests/extensions/editheader/execute.svtest \
 	tests/extensions/extlists/errors.svtest \
 	tests/extensions/extlists/basic.svtest \
@@ -245,11 +248,14 @@ $(extprograms_test_cases):
 	@rm -rf $(TEST_WORKDIR)
 	@$(TEST_EXTPROGRAMS_BIN) -W $(TEST_WORKDIR) $(top_srcdir)/$@
 
-.PHONY: test test-plugins $(test_cases) $(failure_test_cases) $(extprograms_test_cases) prepare_test_case
+.PHONY: test test-plugins $(test_cases) $(failure_test_cases) $(extprograms_test_cases) prepare_test_cases
 test: all-am $(test_cases) $(failure_test_cases)
 test-plugins: all-am $(extprograms_test_cases)
 
-check: check-am test
+# Run the tests after check-recursive, which also runs check-am in this
+# directory, has finished.
+check:
+	@$(MAKE) $(AM_MAKEFLAGS) test
 
 version.txt:
 	$(AM_V_GEN)env VERSION=$(PACKAGE_VERSION) $(top_srcdir)/build-aux/git-version-gen > $@
